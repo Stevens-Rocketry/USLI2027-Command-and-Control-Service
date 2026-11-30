@@ -11,6 +11,11 @@ env:
   CFLAGS: -O2 -g -pipe
   LDFLAGS: -Wl,-O1 -Wl,--hash-style=gnu -Wl,--as-needed -Wl,-z,relro,-z,now
 
+  # Services that ccservice starts/stops, one Stevens-Rocketry repo per line.
+  # Add a repo here whenever a new state references a new service.
+  SERVICES: |
+    USLI2027-Test-Service
+
 jobs:
   build:
     runs-on: ubuntu-26.04-arm
@@ -27,20 +32,40 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc make libsystemd-dev
       - run: make
 
-      # Install the repo's .service file and the binary it points to,
-      # start it, and check it is still running with no restarts.
+      # Install each repo's .service file and the binary its ExecStart points to.
+      # Managed services are installed but not started (ccservice starts them).
+      - name: Install services
+        run: |
+          install_service() {
+            unit=$(cd "$1" && ls *.service)
+            bin=$(sed -n 's/^ExecStart=//p' "$1/$unit" | cut -d' ' -f1)
+            sudo install -m 755 "$1/$(basename "$bin")" "$bin"
+            sudo install -m 644 "$1/$unit" /etc/systemd/system/
+            echo "$unit" >> /tmp/units
+          }
+          for repo in $SERVICES; do
+            git clone --depth 1 "https://github.com/Stevens-Rocketry/$repo" "/tmp/$repo"
+            make -C "/tmp/$repo"
+            install_service "/tmp/$repo"
+          done
+          install_service .
+          sudo systemctl daemon-reload
+
+      # Start ccservice, let it run past a few watchdog intervals, then check it is
+      # still active and was never restarted.
       - name: Start with systemd
         run: |
           unit=$(ls *.service)
-          bin=$(sed -n 's/^ExecStart=//p' "$unit" | cut -d' ' -f1)
-          sudo install -m 755 "$(basename "$bin")" "$bin"
-          sudo install -m 644 "$unit" /etc/systemd/system/
-          sudo systemctl daemon-reload
           sudo systemctl start "$unit"
           sleep 15
+          for u in $(cat /tmp/units); do
+            echo "$u: $(systemctl show -p ActiveState --value "$u"), restarts: $(systemctl show -p NRestarts --value "$u")"
+          done
           systemctl is-active "$unit"
           test "$(systemctl show -p NRestarts --value "$unit")" = 0
 
       - name: Service logs
         if: always()
-        run: sudo journalctl -u "$(ls *.service)" --no-pager
+        run: |
+          [ -f /tmp/units ] || exit 0
+          sudo journalctl $(sed 's/^/-u /' /tmp/units) --no-pager
